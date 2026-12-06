@@ -1,0 +1,1015 @@
+//@version=6
+// ============================================================================
+// GigaBTC Bitcoin Quantile Forecast Indicator
+// Author:  GigaBTC Quantitative Research
+// License: MIT
+//
+// Strictly causal, walk-forward Bitcoin monthly forecasting ensemble:
+//   - Component A: Anchored Damped Halving-Cycle Estimator
+//   - Component B: Exact L1 (Median) Power-Law Regression + Damped Epoch-Phase Oscillator
+//   - Ensemble E:  Equal-Weight Log-Space Median  E = 0.5 * A + 0.5 * B
+//   - Corridor:    Non-Parametric Causal [q10, q90] & [q25, q75] Quantile Bands
+//
+// Non-Repainting Design:
+//   Monthly closes are committed strictly from completed calendar months via
+//   request.security(..., "M", close[1], barmerge.gaps_off, barmerge.lookahead_off).
+//   Historical plotted values at bar t are generated strictly from origins <= t - H.
+//   The forward projection fan extends from the latest completed monthly close.
+// ============================================================================
+
+indicator(
+     title           = "GigaBTC Bitcoin Quantile Forecast (v1.02)",
+     shorttitle      = "GigaBTC v1.02",
+     overlay         = true,
+     max_lines_count = 200,
+     max_labels_count = 50,
+     max_boxes_count = 20
+ )
+
+// ── Model Version Constant (synced with gigabtc-model releases) ──────────────
+var string MODEL_VERSION = "v1.02"
+
+// ── User Inputs ──────────────────────────────────────────────────────────────
+string grpModel = "Model & Horizon"
+int   i_horizon    = input.int(1,    "Walk-Forward Evaluation Horizon (Months)", minval=1, maxval=24, group=grpModel, tooltip="Causal walk-forward horizon H for historical bands: on bar t, displays the forecast made strictly at t - H.")
+int   i_projMonths = input.int(12,   "Forward Forecast Fan (Months)",            minval=1, maxval=24, group=grpModel, tooltip="Number of future months projected to the right of the latest bar.")
+float i_g4Floor    = input.float(0.244945, "M2 48M Cycle Growth Floor (g4)",     minval=0.0, maxval=1.0, step=0.005, group=grpModel, tooltip="Long-run 48-month nominal liquidity growth floor for Component A.")
+bool  i_bridgeHist = input.bool(true, "Bridge Pre-Listing History (2010-2017)",  group=grpModel, tooltip="Prepends historical monthly BTC/USD closes strictly prior to the chart's first bar so newer exchange tickers match full-history estimation.")
+
+string grpVis = "Visual Layers"
+bool  i_showA      = input.bool(false, "Show Component A (Halving Cycle)",       group=grpVis)
+bool  i_showB      = input.bool(false, "Show Component B (L1 Power-Law + Osc.)", group=grpVis)
+bool  i_showInner  = input.bool(true,  "Show Inner Corridor (q25 - q75)",        group=grpVis)
+bool  i_showOuter  = input.bool(true,  "Show Outer Corridor (q10 - q90)",        group=grpVis)
+bool  i_showFan    = input.bool(true,  "Show Forward Forecast Fan",              group=grpVis)
+bool  i_showHud    = input.bool(true,  "Show HUD Valuation Table",               group=grpVis)
+string i_hudPos    = input.string("Top Right", "HUD Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=grpVis)
+
+string grpCol = "Palette"
+color c_med   = input.color(#F7931A, "Ensemble E Median (q50)", group=grpCol)
+color c_compA = input.color(#2962FF, "Component A",             group=grpCol)
+color c_compB = input.color(#AB47BC, "Component B",             group=grpCol)
+color c_q90   = input.color(#EF5350, "Upper Corridor (q90)",    group=grpCol)
+color c_q10   = input.color(#26A69A, "Lower Corridor (q10)",    group=grpCol)
+
+// ── Mathematical Constants ───────────────────────────────────────────────────
+var float FLOOR_DD             = math.log(1.0 / 0.65)
+var float BOTTOM_REBOUND_RATIO = 1.50
+var float TOP_DRAWDOWN_RATIO   = 0.70
+var float OSC_TAU              = 24.0
+var int   GRID_N               = 25
+var int   CORR_MAX_H           = 72
+var int   C_START_IDX          = 92   // 2018-03 (index relative to 2010-07 = 0)
+var int   IDX_2018_12          = 101  // 2018-12
+var int   IDX_2022_11          = 148  // 2022-11
+
+// Deterministic halving schedule (monthly indices relative to 2010-07 = 0)
+var array<int> HAL = array.from(28, 72, 118, 165, 213, 261, 309, 357, 405, 453, 501, 549, 597)
+var array<int> EPOCH_STARTS = array.from(-20, 28, 72, 118, 165, 213, 261, 309, 357, 405, 453, 501, 549, 597)
+
+// Pre-listing monthly BTC/USD reference closes (2010-07 through 2017-07, 85 months)
+// Used ONLY for calendar months strictly prior to the chart's first completed bar.
+var array<float> SEED_CLOSES = array.from(
+     0.06754580, 0.06000000, 0.06190000, 0.19250000, 0.20820000, 0.30000000,
+     0.52513687, 0.86022092, 0.78461000, 3.50000000, 8.72157640, 16.1852630,
+     13.3729060, 8.19915180, 5.14368590, 3.26509820, 2.96604150, 4.71430630,
+     5.53822030, 4.87274880, 4.88977690, 4.94211680, 5.18163970, 6.68042760,
+     9.32099840, 10.1024100, 12.3916220, 11.1460720, 12.5861390, 13.5455520,
+     20.5116430, 33.3752940, 93.8992380, 139.129650, 127.816490, 89.4809080,
+     98.0244200, 128.377980, 126.090260, 203.283650, 1119.29670, 729.557580,
+     803.237600, 551.294770, 455.355350, 448.875720, 627.892420, 638.946110,
+     581.975560, 478.511430, 389.264040, 337.182910, 378.690400, 320.662290,
+     217.332160, 254.948450, 244.712490, 236.327980, 229.450550, 263.854360,
+     284.597320, 230.689470, 236.739850, 314.119510, 377.389840, 429.677150,
+     366.341690, 437.775870, 415.956810, 449.900480, 530.943690, 674.284810,
+     624.804490, 572.272760, 608.865840, 698.897730, 742.204450, 968.970600,
+     968.499110, 1188.39990, 1081.74350, 1381.95640, 2299.43260, 2452.71210,
+     2862.61130
+ )
+
+// ── Calendar & Genesis Helpers ───────────────────────────────────────────────
+f_jdn(int y, int m, int d) =>
+    int a  = int(math.floor((14 - m) / 12.0))
+    int yy = y + 4800 - a
+    int mm = m + 12 * a - 3
+    d + int(math.floor((153 * mm + 2) / 5.0)) + 365 * yy + int(math.floor(yy / 4.0)) - int(math.floor(yy / 100.0)) + int(math.floor(yy / 400.0)) - 32045
+
+var int GENESIS_JDN = f_jdn(2009, 1, 3)
+
+f_monthEndDay(int y, int m) =>
+    bool leap = (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+    m == 2 ? (leap ? 29 : 28) : (m == 4 or m == 6 or m == 9 or m == 11 ? 30 : 31)
+
+f_logDaysMonthEnd(int y, int m) =>
+    int d = f_monthEndDay(y, m)
+    math.log(float(f_jdn(y, m, d) - GENESIS_JDN))
+
+f_addMonths(int y, int m, int delta) =>
+    int tot = y * 12 + (m - 1) + delta
+    int ny  = int(math.floor(tot / 12.0))
+    int nm  = tot - ny * 12 + 1
+    [ny, nm]
+
+f_monthIndex(int y, int m) =>
+    (y - 2010) * 12 + (m - 7)
+
+f_roundHalfEven(float x) =>
+    float fl = math.floor(x)
+    float diff = x - fl
+    int res = diff > 0.5 ? int(fl) + 1 : diff < 0.5 ? int(fl) : (int(fl) % 2 == 0 ? int(fl) : int(fl) + 1)
+    res
+
+f_epochPhase(int t) =>
+    int k = 0
+    int n = array.size(EPOCH_STARTS)
+    for i = 0 to n - 1
+        if array.get(EPOCH_STARTS, i) <= t
+            k := i
+    [k, t - array.get(EPOCH_STARTS, k)]
+
+// ── Array Math Helpers ───────────────────────────────────────────────────────
+f_argmax(array<float> arr, int a, int b) =>
+    int bestIdx = a
+    float bestVal = array.get(arr, a)
+    if a < b
+        for i = a + 1 to b
+            float v = array.get(arr, i)
+            if v > bestVal
+                bestVal := v
+                bestIdx := i
+    bestIdx
+
+f_argmin(array<float> arr, int a, int b) =>
+    int bestIdx = a
+    float bestVal = array.get(arr, a)
+    if a < b
+        for i = a + 1 to b
+            float v = array.get(arr, i)
+            if v < bestVal
+                bestVal := v
+                bestIdx := i
+    bestIdx
+
+f_maxSlice(array<float> arr, int a, int b) =>
+    float bestVal = array.get(arr, a)
+    if a < b
+        for i = a + 1 to b
+            float v = array.get(arr, i)
+            if v > bestVal
+                bestVal := v
+    bestVal
+
+f_interpTemplate(array<float> shape, float tau) =>
+    float tc = math.max(0.0, math.min(1.0, tau))
+    int n = array.size(shape)
+    float pos = tc * float(n - 1)
+    int lo = int(math.floor(pos))
+    int hi = math.min(lo + 1, n - 1)
+    float frac = pos - float(lo)
+    array.get(shape, lo) * (1.0 - frac) + array.get(shape, hi) * frac
+
+f_legShape(array<float> prices, int a, int b, bool isUp) =>
+    array<float> out = array.new<float>(GRID_N + 1, 0.0)
+    int maxIdx = array.size(prices) - 1
+    for k = 0 to GRID_N
+        float f = float(a) + float(b - a) * float(k) / float(GRID_N)
+        int lo = int(math.floor(f))
+        int hi = math.min(lo + 1, maxIdx)
+        float frac = f - float(lo)
+        float v = math.log(array.get(prices, lo)) * (1.0 - frac) + math.log(array.get(prices, hi)) * frac
+        array.set(out, k, v)
+    float v0 = array.get(out, 0)
+    float vN = array.get(out, GRID_N)
+    float denom = isUp ? (vN - v0) : (v0 - vN)
+    for k = 0 to GRID_N
+        float v = array.get(out, k)
+        array.set(out, k, isUp ? (v - v0) / denom : (v0 - v) / denom)
+    out
+
+f_smoothTemplate(array<float> s) =>
+    int n = array.size(s)
+    array<float> out = array.new<float>(n, 0.0)
+    array.set(out, 0, 0.0)
+    array.set(out, n - 1, 1.0)
+    if n > 2
+        for i = 1 to n - 2
+            float v = 0.25 * array.get(s, i - 1) + 0.5 * array.get(s, i) + 0.25 * array.get(s, i + 1)
+            array.set(out, i, v)
+    out
+
+// ── Component A: Anchored Damped Halving-Cycle Estimator ─────────────────────
+f_projectComponentA(array<float> prices, array<float> logPrices, int c, int horizon, float g4Val) =>
+    // 1. Confirmed cycle tops (halvings 0..3)
+    array<int>   topJ    = array.new<int>()
+    array<int>   topIdx  = array.new<int>()
+    array<int>   topConf = array.new<int>()
+    for j = 0 to 3
+        int h = array.get(HAL, j)
+        int a = h + 6
+        int b = math.min(h + 24, c)
+        if b <= a
+            break
+        int t = f_argmax(prices, a, b)
+        int cf = -1
+        if t + 2 <= c
+            float pt = array.get(prices, t)
+            for k = t + 2 to c
+                if array.get(prices, k) <= TOP_DRAWDOWN_RATIO * pt and f_maxSlice(prices, t, k) <= pt
+                    cf := k
+                    break
+        if cf == -1
+            break
+        int checkEnd = math.min(h + 24, cf)
+        if t != f_argmax(prices, a, checkEnd)
+            break
+        array.push(topJ, j)
+        array.push(topIdx, t)
+        array.push(topConf, cf)
+
+    int nTops = array.size(topIdx)
+    array<float> out = array.new<float>(horizon, na)
+
+    if nTops > 0
+        // 2. Pre-2013 cycle 0 (2011-01 = idx 6, 2011-09 = idx 14)
+        int t11 = f_argmax(prices, 6, 14)
+        int b11 = f_argmin(prices, t11 + 1, array.get(HAL, 0))
+
+        int prevB = b11
+        array<float> upLegs  = array.new<float>()
+        array<float> dnDepth = array.new<float>()
+        array<int>   dnTop   = array.new<int>()
+        array<int>   dnBot   = array.new<int>()
+        array.push(dnTop, t11)
+        array.push(dnBot, b11)
+        array.push(dnDepth, math.log(array.get(prices, t11) / array.get(prices, b11)))
+
+        array<float> topU     = array.new<float>()
+        array<int>   topBot   = array.new<int>()
+        array<bool>  topBotOk = array.new<bool>()
+        array<float> topDdObs = array.new<float>()
+
+        for i = 0 to nTops - 1
+            int tj = array.get(topJ, i)
+            int ti = array.get(topIdx, i)
+            float uVal = math.log(array.get(prices, ti) / array.get(prices, prevB))
+            array.push(topU, uVal)
+            array.push(upLegs, uVal)
+
+            int nextHal = array.get(HAL, tj + 1)
+            int endIdx  = math.min(c, nextHal)
+            int s       = f_argmin(prices, ti + 1, endIdx)
+            bool ok     = (f_maxSlice(prices, s, c) >= BOTTOM_REBOUND_RATIO * array.get(prices, s)) or (c >= nextHal)
+            float ddVal = math.log(array.get(prices, ti) / array.get(prices, s))
+            array.push(topBot, s)
+            array.push(topBotOk, ok)
+            array.push(topDdObs, ddVal)
+            if ok
+                array.push(dnTop, ti)
+                array.push(dnBot, s)
+                array.push(dnDepth, ddVal)
+            prevB := s
+
+        // 3. Provisional top check
+        bool hasProv   = false
+        int  provJ     = 0
+        int  provTop   = 0
+        int  provBot   = 0
+        float provU    = 0.0
+        float provDd   = 0.0
+        if nTops < 4 and array.get(topBotOk, nTops - 1) and c >= array.get(HAL, nTops) + 14
+            int aP = array.get(HAL, nTops) + 6
+            int bP = math.min(array.get(HAL, nTops) + 24, c)
+            int tP = f_argmax(prices, aP, bP)
+            int lastBotIdx = array.get(topBot, nTops - 1)
+            if array.get(prices, tP) > array.get(prices, lastBotIdx)
+                hasProv := true
+                provJ   := nTops
+                provTop := tP
+                provU   := math.log(array.get(prices, tP) / array.get(prices, lastBotIdx))
+                provBot := tP + 1 <= c ? f_argmin(prices, tP + 1, c) : c
+                provDd  := math.log(array.get(prices, tP) / array.get(prices, provBot))
+
+        // 4. Geometric damping ratios & timing offsets
+        float dUp = 1.0
+        if array.size(upLegs) > 1
+            float sumLogU = 0.0
+            for i = 0 to array.size(upLegs) - 2
+                sumLogU += math.log(array.get(upLegs, i + 1) / array.get(upLegs, i))
+            dUp := math.exp(sumLogU / float(array.size(upLegs) - 1))
+
+        float dDn = 1.0
+        if array.size(dnDepth) > 1
+            float sumLogD = 0.0
+            for i = 0 to array.size(dnDepth) - 2
+                sumLogD += math.log(array.get(dnDepth, i + 1) / array.get(dnDepth, i))
+            dDn := math.exp(sumLogD / float(array.size(dnDepth) - 1))
+
+        array<float> topOffs = array.new<float>()
+        array<float> botOffs = array.new<float>()
+        for i = 0 to nTops - 1
+            int hj = array.get(HAL, array.get(topJ, i))
+            array.push(topOffs, float(array.get(topIdx, i) - hj))
+            if array.get(topBotOk, i)
+                array.push(botOffs, float(array.get(topBot, i) - hj))
+        if array.size(botOffs) == 0
+            array.push(botOffs, 29.0)
+
+        int ot = f_roundHalfEven(array.median(topOffs))
+        int ob = f_roundHalfEven(array.median(botOffs))
+
+        // 5. Normalized leg shape templates
+        array<float> su = array.new<float>(GRID_N + 1, 0.0)
+        array<float> sd = array.new<float>(GRID_N + 1, 0.0)
+        int nDnTemplates = 0
+        int pb = b11
+        for i = 0 to nTops - 1
+            int ti = array.get(topIdx, i)
+            array<float> legU = f_legShape(prices, pb, ti, true)
+            for k = 0 to GRID_N
+                array.set(su, k, array.get(su, k) + array.get(legU, k) / float(nTops))
+            if array.get(topBotOk, i)
+                int bi = array.get(topBot, i)
+                array<float> legD = f_legShape(prices, ti, bi, false)
+                for k = 0 to GRID_N
+                    array.set(sd, k, array.get(sd, k) + array.get(legD, k))
+                nDnTemplates += 1
+            pb := array.get(topBot, i)
+
+        if nDnTemplates > 0
+            for k = 0 to GRID_N
+                array.set(sd, k, array.get(sd, k) / float(nDnTemplates))
+        else
+            for k = 0 to GRID_N
+                array.set(sd, k, float(k) / float(GRID_N))
+
+        array<float> sUp = f_smoothTemplate(su)
+        array<float> sDn = f_smoothTemplate(sd)
+
+        // 6. Anchor chain from active cycle
+        int   xJ     = hasProv ? provJ   : array.get(topJ, nTops - 1)
+        int   xTop   = hasProv ? provTop : array.get(topIdx, nTops - 1)
+        int   xBot   = hasProv ? provBot : array.get(topBot, nTops - 1)
+        bool  xBotOk = hasProv ? false   : array.get(topBotOk, nTops - 1)
+        float xU     = hasProv ? provU   : array.get(topU, nTops - 1)
+        float xDdObs = hasProv ? provDd  : array.get(topDdObs, nTops - 1)
+
+        float lt = math.log(array.get(prices, xTop))
+        float lc = array.get(logPrices, c)
+        int   tb = array.get(HAL, xJ) + ob
+
+        array<int>   ancIdx  = array.new<int>()
+        array<float> ancVal  = array.new<float>()
+        array<bool>  ancIsUp = array.new<bool>()
+        array<int>   ancSt   = array.new<int>()
+
+        float dPrev     = 0.0
+        float uPrev     = xU
+        int   lastBIdx  = 0
+        float lastBLv   = 0.0
+
+        if not xBotOk
+            float lastConfDd = array.get(dnDepth, array.size(dnDepth) - 1)
+            float dDnPred = tb > c ? math.max(xDdObs, math.min(math.max(FLOOR_DD, lastConfDd * dDn), xU)) : xDdObs
+            int tbAdj = math.max(tb, c)
+            float lb  = tbAdj > c ? (lt - dDnPred) : math.min(lc, lt - xDdObs)
+            array.push(ancIdx, tbAdj)
+            array.push(ancVal, lb)
+            array.push(ancIsUp, false)
+            array.push(ancSt, xTop)
+            dPrev    := lt - lb
+            lastBIdx := tbAdj
+            lastBLv  := lb
+        else
+            dPrev    := xDdObs
+            lastBIdx := xBot
+            lastBLv  := math.log(array.get(prices, xBot))
+
+        int   jj        = xJ + 1
+        float prevTopLv = lt
+        int   guardIter = 0
+        while jj < array.size(HAL) and guardIter < 12
+            guardIter += 1
+            float uJ   = uPrev * dUp
+            int   tt   = array.get(HAL, jj) + ot
+            float ltop = math.max(lastBLv + uJ, math.max(prevTopLv + g4Val, lastBLv + g4Val + FLOOR_DD))
+            if tt <= c
+                break
+            int lastAnc = array.size(ancIdx) > 0 ? array.get(ancIdx, array.size(ancIdx) - 1) : c
+            if tt <= lastAnc
+                tt := lastAnc + 12
+            array.push(ancIdx, tt)
+            array.push(ancVal, ltop)
+            array.push(ancIsUp, true)
+            array.push(ancSt, lastBIdx)
+
+            float dJ  = math.min(math.max(FLOOR_DD, dPrev * dDn), ltop - (lastBLv + g4Val))
+            int   tb2 = math.max(array.get(HAL, jj) + ob, tt + 6)
+            float lb2 = ltop - dJ
+            prevTopLv := ltop
+            array.push(ancIdx, tb2)
+            array.push(ancVal, lb2)
+            array.push(ancIsUp, false)
+            array.push(ancSt, tt)
+            lastBIdx := tb2
+            lastBLv  := lb2
+            dPrev    := dJ
+            uPrev    := uJ
+            jj       += 1
+            if tb2 > c + horizon + 24
+                break
+
+        // 7. Interpolate along anchors for h = 1..horizon
+        int   prevI = c
+        float prevV = lc
+        int   nAnc  = array.size(ancIdx)
+        if nAnc > 0
+            for n = 0 to nAnc - 1
+                int   ai   = array.get(ancIdx, n)
+                float av   = array.get(ancVal, n)
+                bool  isUp = array.get(ancIsUp, n)
+                int   st   = array.get(ancSt, n)
+                array<float> sh = isUp ? sUp : sDn
+                float tauC = n == 0 ? float(c - st) / float(math.max(1, ai - st)) : 0.0
+                float sC   = n == 0 ? f_interpTemplate(sh, tauC) : 0.0
+                if prevI + 1 <= ai
+                    for t = prevI + 1 to ai
+                        if t - c > horizon
+                            break
+                        float tau  = tauC + (1.0 - tauC) * float(t - prevI) / float(math.max(1, ai - prevI))
+                        float frac = (f_interpTemplate(sh, tau) - sC) / math.max(1e-9, 1.0 - sC)
+                        array.set(out, t - c - 1, prevV + (av - prevV) * frac)
+                prevI := ai
+                prevV := av
+                if ai - c >= horizon
+                    break
+    out
+
+// ── Component B: Exact L1 Power-Law Regression + Damped Phase Oscillator ─────
+f_l1Loss(array<float> x, array<float> y, int n, float b, array<float> scratch) =>
+    for i = 0 to n - 1
+        array.set(scratch, i, array.get(y, i) - b * array.get(x, i))
+    float a = array.median(scratch)
+    float loss = 0.0
+    for i = 0 to n - 1
+        loss += math.abs(array.get(scratch, i) - a)
+    [loss, a]
+
+f_fitL1Line(array<float> x, array<float> y, int c) =>
+    int n = c + 1
+    // OLS slope for search center
+    float sx = 0.0
+    float sy = 0.0
+    for i = 0 to n - 1
+        sx += array.get(x, i)
+        sy += array.get(y, i)
+    float mx = sx / float(n)
+    float my = sy / float(n)
+    float num = 0.0
+    float den = 0.0
+    for i = 0 to n - 1
+        float dx = array.get(x, i) - mx
+        num += dx * (array.get(y, i) - my)
+        den += dx * dx
+    float bOls = den > 0.0 ? num / den : 5.8
+
+    // Golden-section search with interior-point reuse (60 iters -> < 3e-12 precision)
+    float lo  = bOls - 5.0
+    float hi  = bOls + 5.0
+    float phi = (math.sqrt(5.0) - 1.0) / 2.0
+    array<float> scratch = array.new<float>(n, 0.0)
+
+    float m1 = hi - phi * (hi - lo)
+    float m2 = lo + phi * (hi - lo)
+    [f1, a1] = f_l1Loss(x, y, n, m1, scratch)
+    [f2, a2] = f_l1Loss(x, y, n, m2, scratch)
+
+    for iter = 0 to 59
+        if f1 < f2
+            hi := m2
+            m2 := m1
+            f2 := f1
+            m1 := hi - phi * (hi - lo)
+            [nf1, tmpA1] = f_l1Loss(x, y, n, m1, scratch)
+            f1 := nf1
+        else
+            lo := m1
+            m1 := m2
+            f1 := f2
+            m2 := lo + phi * (hi - lo)
+            [nf2, tmpA2] = f_l1Loss(x, y, n, m2, scratch)
+            f2 := nf2
+
+    float bOpt = 0.5 * (lo + hi)
+    [optLoss, aOpt] = f_l1Loss(x, y, n, bOpt, scratch)
+    [aOpt, bOpt]
+
+f_interpPhaseProfile(array<int> phases, array<float> vals, int p) =>
+    int n = array.size(phases)
+    float res = 0.0
+    if p <= array.get(phases, 0)
+        res := array.get(vals, 0)
+    else if p >= array.get(phases, n - 1)
+        res := array.get(vals, n - 1)
+    else
+        for i = 0 to n - 2
+            int p0 = array.get(phases, i)
+            int p1 = array.get(phases, i + 1)
+            if p >= p0 and p <= p1
+                float frac = float(p - p0) / float(math.max(1, p1 - p0))
+                res := array.get(vals, i) * (1.0 - frac) + array.get(vals, i + 1) * frac
+                break
+    res
+
+f_projectComponentB(array<float> logDays, array<float> logPrices, int c, int origY, int origM, int horizon) =>
+    [aOpt, bOpt] = f_fitL1Line(logDays, logPrices, c)
+    int n = c + 1
+    array<float> resid = array.new<float>(n, 0.0)
+    for i = 0 to n - 1
+        array.set(resid, i, array.get(logPrices, i) - (aOpt + bOpt * array.get(logDays, i)))
+
+    [curEpoch, curPhaseTmp] = f_epochPhase(c)
+
+    // Collect completed epochs (count >= 24 and e != curEpoch)
+    array<int>   compEpochs = array.new<int>()
+    array<float> compAmps   = array.new<float>()
+    // Store standardized 48-phase profiles for all completed epochs (flattened)
+    array<float> compProfs  = array.new<float>()
+
+    for e = 0 to curEpoch - 1
+        array<int>   ePh = array.new<int>()
+        array<float> eV  = array.new<float>()
+        for t = 0 to c
+            [ep, ph] = f_epochPhase(t)
+            if ep == e
+                array.push(ePh, ph)
+                array.push(eV, array.get(resid, t))
+        if array.size(eV) >= 24
+            float mu = array.avg(eV)
+            float sd = array.stdev(eV, biased=true)
+            float denom = math.max(sd, 1e-6)
+            array<float> zV = array.new<float>(array.size(eV), 0.0)
+            for k = 0 to array.size(eV) - 1
+                array.set(zV, k, (array.get(eV, k) - mu) / denom)
+            array.push(compEpochs, e)
+            array.push(compAmps, sd)
+            for p = 0 to 47
+                array.push(compProfs, f_interpPhaseProfile(ePh, zV, p))
+
+    int nComp = array.size(compEpochs)
+    array<float> out = array.new<float>(horizon, na)
+
+    if nComp > 0
+        // Average up to 2 most recent completed epochs
+        int startIdx = math.max(0, nComp - 2)
+        int usedCnt  = nComp - startIdx
+        array<float> rawShape = array.new<float>(48, 0.0)
+        for idx = startIdx to nComp - 1
+            int base = idx * 48
+            for p = 0 to 47
+                array.set(rawShape, p, array.get(rawShape, p) + array.get(compProfs, base + p) / float(usedCnt))
+
+        // 5-point circular moving average
+        array<float> shape = array.new<float>(48, 0.0)
+        for p = 0 to 47
+            float s5 = 0.0
+            for d = -2 to 2
+                int idx = (p + d + 48) % 48
+                s5 += array.get(rawShape, idx)
+            array.set(shape, p, s5 / 5.0)
+
+        // Geometric damping across completed epochs
+        float dmp = 1.0
+        if nComp > 1
+            float sumLog = 0.0
+            for i = 0 to nComp - 2
+                sumLog += math.log(array.get(compAmps, i + 1) / array.get(compAmps, i))
+            dmp := math.min(math.exp(sumLog / float(nComp - 1)), 1.0)
+
+        float lastAmp   = array.get(compAmps, nComp - 1)
+        int   lastEpoch = array.get(compEpochs, nComp - 1)
+
+        [ec, fc] = f_epochPhase(c)
+        float devC   = lastAmp * math.pow(dmp, float(math.max(0, ec - lastEpoch))) * array.get(shape, math.min(fc, 47))
+        float offset = array.get(resid, c) - devC
+
+        for h = 1 to horizon
+            [ty, tm] = f_addMonths(origY, origM, h)
+            float ld = f_logDaysMonthEnd(ty, tm)
+            float tr = aOpt + bOpt * ld
+            [eh, fh] = f_epochPhase(c + h)
+            float devH = lastAmp * math.pow(dmp, float(math.max(0, eh - lastEpoch))) * array.get(shape, math.min(fh, 47))
+            array.set(out, h - 1, tr + devH + offset * math.exp(-float(h) / OSC_TAU))
+    [out, aOpt, bOpt]
+
+// ── Non-Parametric Corridor Calibration ──────────────────────────────────────
+f_realtimeBand(array<int> origC, array<float> origPreds, array<float> logPrices, int origin, int horizon) =>
+    int nOrig = array.size(origC)
+    int w     = math.max(2, int(math.floor(horizon / 6.0)))
+    array<float> errs = array.new<float>()
+
+    if nOrig > 0
+        for oi = 0 to nOrig - 1
+            int c_ = array.get(origC, oi)
+            int base = oi * CORR_MAX_H
+            int hLo = math.max(1, horizon - w)
+            int hHi = math.min(CORR_MAX_H, horizon + w)
+            if hLo <= hHi
+                for hh = hLo to hHi
+                    if c_ + hh <= origin and c_ + hh < array.size(logPrices)
+                        float pr = array.get(origPreds, base + hh - 1)
+                        if not na(pr)
+                            array.push(errs, array.get(logPrices, c_ + hh) - pr)
+
+    float q10 = na
+    float q25 = na
+    float q75 = na
+    float q90 = na
+
+    if array.size(errs) >= 8
+        q10 := array.percentile_linear_interpolation(errs, 10.0)
+        q25 := array.percentile_linear_interpolation(errs, 25.0)
+        q75 := array.percentile_linear_interpolation(errs, 75.0)
+        q90 := array.percentile_linear_interpolation(errs, 90.0)
+    else if horizon > 1 and nOrig > 0
+        for hh = horizon - 1 to 1 by -1
+            array.clear(errs)
+            int gLo = math.max(1, hh - 2)
+            int gHi = math.min(CORR_MAX_H, hh + 2)
+            for oi = 0 to nOrig - 1
+                int c_ = array.get(origC, oi)
+                int base = oi * CORR_MAX_H
+                for g = gLo to gHi
+                    if c_ + g <= origin and c_ + g < array.size(logPrices)
+                        float pr = array.get(origPreds, base + g - 1)
+                        if not na(pr)
+                            array.push(errs, array.get(logPrices, c_ + g) - pr)
+            if array.size(errs) >= 8
+                float sc = math.sqrt(float(horizon) / float(hh))
+                q10 := array.percentile_linear_interpolation(errs, 10.0) * sc
+                q25 := array.percentile_linear_interpolation(errs, 25.0) * sc
+                q75 := array.percentile_linear_interpolation(errs, 75.0) * sc
+                q90 := array.percentile_linear_interpolation(errs, 90.0) * sc
+                break
+    [q10, q25, q75, q90]
+
+f_pooledCorridor(array<int> origC, array<float> origPreds, array<float> logPrices, int lastComplete, int maxH) =>
+    int nOrig = array.size(origC)
+    array<float> lo10 = array.new<float>(maxH, na)
+    array<float> hi90 = array.new<float>(maxH, na)
+    array<float> errs = array.new<float>()
+    int hMaxOk = 0
+
+    for h = 1 to maxH
+        array.clear(errs)
+        int hLo = math.max(1, h - 2)
+        int hHi = math.min(CORR_MAX_H, h + 2)
+        if nOrig > 0
+            for oi = 0 to nOrig - 1
+                int c_ = array.get(origC, oi)
+                int base = oi * CORR_MAX_H
+                for hh = hLo to hHi
+                    if c_ + hh <= lastComplete and c_ + hh < array.size(logPrices)
+                        float pr = array.get(origPreds, base + hh - 1)
+                        if not na(pr)
+                            array.push(errs, array.get(logPrices, c_ + hh) - pr)
+        if array.size(errs) >= 8 and h <= CORR_MAX_H
+            array.set(lo10, h - 1, array.percentile_linear_interpolation(errs, 10.0))
+            array.set(hi90, h - 1, array.percentile_linear_interpolation(errs, 90.0))
+            hMaxOk := h
+
+    if hMaxOk > 0
+        float refLo = array.get(lo10, hMaxOk - 1)
+        float refHi = array.get(hi90, hMaxOk - 1)
+        for h = 1 to maxH
+            if na(array.get(lo10, h - 1))
+                float fac = math.min(1.5, math.sqrt(float(h) / float(hMaxOk)))
+                array.set(lo10, h - 1, refLo * fac)
+                array.set(hi90, h - 1, refHi * fac)
+        // Monotone cumulative min/max anchored at <= 0 / >= 0
+        float runLo = 0.0
+        float runHi = 0.0
+        for h = 1 to maxH
+            runLo := math.min(runLo, math.min(array.get(lo10, h - 1), 0.0))
+            runHi := math.max(runHi, math.max(array.get(hi90, h - 1), 0.0))
+            array.set(lo10, h - 1, runLo)
+            array.set(hi90, h - 1, runHi)
+    [lo10, hi90]
+
+// ── State Arrays (Persistent Across Bars) ────────────────────────────────────
+var array<float> mPrices    = array.new<float>()
+var array<float> mLogPrices = array.new<float>()
+var array<float> mLogDays   = array.new<float>()
+var int          lastRecYM  = -1
+var bool         seeded     = false
+
+// Benchmark origins for causal non-parametric corridor (quarterly + 2018-12 & 2022-11)
+var array<int>   benchOrigC     = array.new<int>()
+var array<float> benchOrigPreds = array.new<float>()
+
+// Walk-forward historical forecast cache (indexed by target month index t)
+var array<float> wfPredA   = array.new<float>()
+var array<float> wfPredB   = array.new<float>()
+var array<float> wfPredE   = array.new<float>()
+var array<float> wfQ10     = array.new<float>()
+var array<float> wfQ25     = array.new<float>()
+var array<float> wfQ75     = array.new<float>()
+var array<float> wfQ90     = array.new<float>()
+
+// Latest completed origin outputs for HUD and forward fan
+var float curFairVal   = na
+var float curCompA     = na
+var float curCompB     = na
+var float curQ10       = na
+var float curQ25       = na
+var float curQ75       = na
+var float curQ90       = na
+var float curL1Slope   = na
+var int   curLastIdx   = -1
+var int   curLastY     = 0
+var int   curLastM     = 0
+var array<float> fwdA  = array.new<float>()
+var array<float> fwdB  = array.new<float>()
+var array<float> fwdE  = array.new<float>()
+var array<float> fwdLo = array.new<float>()
+var array<float> fwdHi = array.new<float>()
+
+// ── Non-Repainting Monthly Close Feed ────────────────────────────────────────
+[secY, secM, secClose] = request.security(
+     syminfo.tickerid,
+     "M",
+     [year(time[1], "UTC"), month(time[1], "UTC"), close[1]],
+     barmerge.gaps_off,
+     barmerge.lookahead_off
+ )
+
+int secYM = not na(secY) and not na(secM) ? secY * 100 + secM : -1
+
+if secYM > lastRecYM and not na(secClose) and secClose > 0.0
+    int targetIdx = f_monthIndex(secY, secM)
+
+    // Optionally bridge pre-listing months strictly before the chart's first bar
+    if not seeded
+        seeded := true
+        if i_bridgeHist and targetIdx > 0
+            int seedCount = math.min(targetIdx, array.size(SEED_CLOSES))
+            for si = 0 to seedCount - 1
+                [sy, sm] = f_addMonths(2010, 7, si)
+                float sc = array.get(SEED_CLOSES, si)
+                array.push(mPrices, sc)
+                array.push(mLogPrices, math.log(sc))
+                array.push(mLogDays, f_logDaysMonthEnd(sy, sm))
+
+    // Append newly completed calendar month (fill any rare missing month gap gracefully)
+    if targetIdx >= array.size(mPrices)
+        while array.size(mPrices) < targetIdx
+            int fillIdx = array.size(mPrices)
+            [fy, fm] = f_addMonths(2010, 7, fillIdx)
+            float prevP = fillIdx > 0 ? array.get(mPrices, fillIdx - 1) : secClose
+            array.push(mPrices, prevP)
+            array.push(mLogPrices, math.log(prevP))
+            array.push(mLogDays, f_logDaysMonthEnd(fy, fm))
+
+        array.push(mPrices, secClose)
+        array.push(mLogPrices, math.log(secClose))
+        array.push(mLogDays, f_logDaysMonthEnd(secY, secM))
+
+        int c = array.size(mPrices) - 1
+        lastRecYM  := secYM
+        curLastIdx := c
+        curLastY   := secY
+        curLastM   := secM
+
+        // Run strictly causal walk-forward update once >= 2018-03
+        if c >= C_START_IDX
+            bool isBenchOrig = ((c - C_START_IDX) % 3 == 0) or (c == IDX_2018_12) or (c == IDX_2022_11)
+            int runH = isBenchOrig ? CORR_MAX_H : math.max(i_horizon, i_projMonths)
+
+            array<float> pA = f_projectComponentA(mPrices, mLogPrices, c, runH, i_g4Floor)
+            [pB, aL1, bL1] = f_projectComponentB(mLogDays, mLogPrices, c, secY, secM, runH)
+            curL1Slope := bL1
+
+            array<float> pE = array.new<float>(runH, na)
+            for h = 0 to runH - 1
+                float va = array.get(pA, h)
+                float vb = array.get(pB, h)
+                if not na(va) and not na(vb)
+                    array.set(pE, h, 0.5 * (va + vb))
+
+            // Store quarterly benchmark origin for non-parametric corridor
+            if isBenchOrig
+                array.push(benchOrigC, c)
+                for h = 0 to CORR_MAX_H - 1
+                    array.push(benchOrigPreds, h < runH ? array.get(pE, h) : na)
+
+            // Store causal forecast made at c for target month c + i_horizon
+            int tgt = c + i_horizon
+            while array.size(wfPredE) <= tgt
+                array.push(wfPredA, na)
+                array.push(wfPredB, na)
+                array.push(wfPredE, na)
+                array.push(wfQ10, na)
+                array.push(wfQ25, na)
+                array.push(wfQ75, na)
+                array.push(wfQ90, na)
+
+            float logA = array.get(pA, i_horizon - 1)
+            float logB = array.get(pB, i_horizon - 1)
+            float logE = array.get(pE, i_horizon - 1)
+            [bq10, bq25, bq75, bq90] = f_realtimeBand(benchOrigC, benchOrigPreds, mLogPrices, c, i_horizon)
+
+            array.set(wfPredA, tgt, not na(logA) ? math.exp(logA) : na)
+            array.set(wfPredB, tgt, not na(logB) ? math.exp(logB) : na)
+            array.set(wfPredE, tgt, not na(logE) ? math.exp(logE) : na)
+            array.set(wfQ10,   tgt, not na(logE) and not na(bq10) ? math.exp(logE + bq10) : na)
+            array.set(wfQ25,   tgt, not na(logE) and not na(bq25) ? math.exp(logE + bq25) : na)
+            array.set(wfQ75,   tgt, not na(logE) and not na(bq75) ? math.exp(logE + bq75) : na)
+            array.set(wfQ90,   tgt, not na(logE) and not na(bq90) ? math.exp(logE + bq90) : na)
+
+            // Cache latest forward projection fan
+            array.clear(fwdA)
+            array.clear(fwdB)
+            array.clear(fwdE)
+            for h = 0 to i_projMonths - 1
+                array.push(fwdA, array.get(pA, h))
+                array.push(fwdB, array.get(pB, h))
+                array.push(fwdE, array.get(pE, h))
+            [pLo, pHi] = f_pooledCorridor(benchOrigC, benchOrigPreds, mLogPrices, c, i_projMonths)
+            fwdLo := pLo
+            fwdHi := pHi
+
+// ── Lookup Strictly Causal Series for Current Bar's Calendar Month ───────────
+int barMonthIdx = f_monthIndex(year(time, "UTC"), month(time, "UTC"))
+bool hasWf = barMonthIdx >= 0 and barMonthIdx < array.size(wfPredE)
+
+float plotA   = hasWf ? array.get(wfPredA, barMonthIdx) : na
+float plotB   = hasWf ? array.get(wfPredB, barMonthIdx) : na
+float plotE   = hasWf ? array.get(wfPredE, barMonthIdx) : na
+float plotQ10 = hasWf ? array.get(wfQ10,   barMonthIdx) : na
+float plotQ25 = hasWf ? array.get(wfQ25,   barMonthIdx) : na
+float plotQ75 = hasWf ? array.get(wfQ75,   barMonthIdx) : na
+float plotQ90 = hasWf ? array.get(wfQ90,   barMonthIdx) : na
+
+if not na(plotE)
+    curFairVal := plotE
+    curCompA   := plotA
+    curCompB   := plotB
+    curQ10     := plotQ10
+    curQ25     := plotQ25
+    curQ75     := plotQ75
+    curQ90     := plotQ90
+
+// ── Historical Plots & Corridor Fills (Global Scope) ─────────────────────────
+p_q90 = plot(i_showOuter ? plotQ90 : na, "q90 Upper Corridor", color=color.new(c_q90, 35), linewidth=1, style=plot.style_line)
+p_q75 = plot(i_showInner ? plotQ75 : na, "q75 Inner Upper",    color=color.new(c_med, 65), linewidth=1, style=plot.style_line)
+p_med = plot(plotE,                      "Ensemble E (q50)",   color=c_med,                linewidth=2, style=plot.style_line)
+p_q25 = plot(i_showInner ? plotQ25 : na, "q25 Inner Lower",    color=color.new(c_med, 65), linewidth=1, style=plot.style_line)
+p_q10 = plot(i_showOuter ? plotQ10 : na, "q10 Lower Corridor", color=color.new(c_q10, 35), linewidth=1, style=plot.style_line)
+
+plot(i_showA ? plotA : na, "Component A (Cycle)",        color=color.new(c_compA, 20), linewidth=1, style=plot.style_line)
+plot(i_showB ? plotB : na, "Component B (Power-Law)",    color=color.new(c_compB, 20), linewidth=1, style=plot.style_line)
+
+fill(p_q90, p_q10, color=i_showOuter ? color.new(c_med, 88) : na, title="80% Quantile Corridor (q10-q90)")
+fill(p_q75, p_q25, color=i_showInner ? color.new(c_med, 82) : na, title="50% Inner Corridor (q25-q75)")
+
+// ── Forward Forecast Fan (Drawn on Last Bar Only, Non-Repainting Anchor) ─────
+var array<line>     fanLines = array.new<line>()
+var array<linefill> fanFills = array.new<linefill>()
+
+if barstate.islast and i_showFan and array.size(fwdE) > 0 and curLastIdx >= C_START_IDX
+    for lf in fanFills
+        linefill.delete(lf)
+    array.clear(fanFills)
+    for ln in fanLines
+        line.delete(ln)
+    array.clear(fanLines)
+
+    int   t0     = curLastY > 0 ? timestamp("UTC", curLastY, curLastM, f_monthEndDay(curLastY, curLastM), 0, 0) : time
+    float y0Med  = array.get(mPrices, curLastIdx)
+    float y0Lo   = y0Med
+    float y0Hi   = y0Med
+    float y0A    = y0Med
+    float y0B    = y0Med
+
+    for h = 0 to array.size(fwdE) - 1
+        float le = array.get(fwdE, h)
+        if not na(le)
+            [fy1, fm1] = f_addMonths(curLastY, curLastM, h + 1)
+            int   t1   = timestamp("UTC", fy1, fm1, f_monthEndDay(fy1, fm1), 0, 0)
+            float y1M  = math.exp(le)
+            float loOff = h < array.size(fwdLo) ? nz(array.get(fwdLo, h), 0.0) : 0.0
+            float hiOff = h < array.size(fwdHi) ? nz(array.get(fwdHi, h), 0.0) : 0.0
+            float y1Lo = math.exp(le + loOff)
+            float y1Hi = math.exp(le + hiOff)
+
+            line lMed = line.new(t0, y0Med, t1, y1M,  xloc=xloc.bar_time, color=c_med, linewidth=2, style=line.style_dashed)
+            array.push(fanLines, lMed)
+
+            if i_showOuter
+                line lHi = line.new(t0, y0Hi, t1, y1Hi, xloc=xloc.bar_time, color=color.new(c_q90, 45), linewidth=1, style=line.style_dotted)
+                line lLo = line.new(t0, y0Lo, t1, y1Lo, xloc=xloc.bar_time, color=color.new(c_q10, 45), linewidth=1, style=line.style_dotted)
+                array.push(fanLines, lHi)
+                array.push(fanLines, lLo)
+                array.push(fanFills, linefill.new(lHi, lLo, color.new(c_med, 86)))
+
+            if i_showA and not na(array.get(fwdA, h))
+                float y1A = math.exp(array.get(fwdA, h))
+                array.push(fanLines, line.new(t0, y0A, t1, y1A, xloc=xloc.bar_time, color=color.new(c_compA, 35), linewidth=1, style=line.style_dotted))
+                y0A := y1A
+
+            if i_showB and not na(array.get(fwdB, h))
+                float y1B = math.exp(array.get(fwdB, h))
+                array.push(fanLines, line.new(t0, y0B, t1, y1B, xloc=xloc.bar_time, color=color.new(c_compB, 35), linewidth=1, style=line.style_dotted))
+                y0B := y1B
+
+            t0    := t1
+            y0Med := y1M
+            y0Lo  := y1Lo
+            y0Hi  := y1Hi
+
+// ── Valuation / Dynamic DCA Zone Classification ──────────────────────────────
+string valZone = "Warming Up"
+color  valCol  = color.gray
+float  pctVsFv = na
+float  corrPos = na
+
+if not na(curFairVal) and curFairVal > 0.0
+    pctVsFv := (close / curFairVal - 1.0) * 100.0
+    if not na(curQ10) and not na(curQ90) and curQ90 > curQ10
+        corrPos := (math.log(close) - math.log(curQ10)) / (math.log(curQ90) - math.log(curQ10)) * 100.0
+    if not na(curQ10) and close < curQ10
+        valZone := "Deep Value (< q10)"
+        valCol  := #00C853
+    else if not na(curQ25) and close < curQ25
+        valZone := "Accumulate (q10-q25)"
+        valCol  := #26A69A
+    else if not na(curQ75) and close <= curQ75
+        valZone := "Fair Value (q25-q75)"
+        valCol  := #F7931A
+    else if not na(curQ90) and close <= curQ90
+        valZone := "Elevated (q75-q90)"
+        valCol  := #FF9800
+    else if not na(curQ90) and close > curQ90
+        valZone := "Overheated (> q90)"
+        valCol  := #EF5350
+    else
+        valZone := close <= curFairVal ? "Below Fair Value" : "Above Fair Value"
+        valCol  := close <= curFairVal ? #26A69A : #FF9800
+
+// ── Cycle Phase & Days Since Last Halving (2024-04-20) ───────────────────────
+var int LAST_HALVING_JDN = f_jdn(2024, 4, 20)
+int curJdn = f_jdn(year(time, "UTC"), month(time, "UTC"), dayofmonth(time, "UTC"))
+int daysSinceHalving = curJdn - LAST_HALVING_JDN
+[hudEpoch, hudPhase] = f_epochPhase(math.max(0, barMonthIdx))
+
+// ── HUD Info Table ───────────────────────────────────────────────────────────
+f_tablePos(string p) =>
+    switch p
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left"  => position.bottom_left
+        => position.top_right
+
+var table hud = table.new(f_tablePos(i_hudPos), 2, 9, bgcolor=color.new(#131722, 12), border_width=1, border_color=color.new(#363A45, 40), frame_width=1, frame_color=color.new(#363A45, 25))
+
+f_fmtUsd(float v) =>
+    na(v) ? "n/a" : "$" + str.tostring(v, "#,###")
+
+if barstate.islast and i_showHud
+    table.cell(hud, 0, 0, "GigaBTC " + MODEL_VERSION, text_color=#F7931A, text_size=size.small, text_halign=text.align_left,  bgcolor=color.new(#1E222D, 0))
+    table.cell(hud, 1, 0, "Quantile Forecast",        text_color=#D1D4DC, text_size=size.small, text_halign=text.align_right, bgcolor=color.new(#1E222D, 0))
+
+    table.cell(hud, 0, 1, "Valuation Zone", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 1, valZone,          text_color=valCol,  text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 2, "Ensemble E (" + str.tostring(i_horizon) + "M WF)", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 2, f_fmtUsd(curFairVal), text_color=#F7931A, text_size=size.tiny, text_halign=text.align_right)
+
+    string diffStr = na(pctVsFv) ? "n/a" : (pctVsFv >= 0 ? "+" : "") + str.tostring(pctVsFv, "#.1") + "%"
+    table.cell(hud, 0, 3, "Price vs. Fair Value", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 3, diffStr,                text_color=not na(pctVsFv) and pctVsFv < 0 ? #26A69A : #EF5350, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 4, "Corridor [q10 | q90]", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 4, f_fmtUsd(curQ10) + " | " + f_fmtUsd(curQ90), text_color=#D1D4DC, text_size=size.tiny, text_halign=text.align_right)
+
+    float fwd12E = array.size(fwdE) >= 12 and not na(array.get(fwdE, 11)) ? math.exp(array.get(fwdE, 11)) : na
+    table.cell(hud, 0, 5, "Forward 12M Median", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 5, f_fmtUsd(fwd12E),     text_color=#D1D4DC, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 6, "Epoch / Phase", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 6, "E" + str.tostring(hudEpoch) + " | Month " + str.tostring(hudPhase) + "/48", text_color=#D1D4DC, text_size=size.tiny, text_halign=text.align_right)
+
+    table.cell(hud, 0, 7, "Days Since Halving", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 7, daysSinceHalving >= 0 ? str.tostring(daysSinceHalving) + " d" : "Pre-Halving", text_color=#D1D4DC, text_size=size.tiny, text_halign=text.align_right)
+
+    string posStr = na(corrPos) ? "n/a" : str.tostring(corrPos, "#.0") + "% of q10-q90"
+    table.cell(hud, 0, 8, "Corridor Position", text_color=#9598A1, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(hud, 1, 8, posStr,              text_color=#D1D4DC, text_size=size.tiny, text_halign=text.align_right)
+
+// ── Alert Conditions (Global Scope) ──────────────────────────────────────────
+bool condCrossBelowQ10 = not na(plotQ10) and ta.crossunder(close, plotQ10)
+bool condCrossBelowFv  = not na(plotE)   and ta.crossunder(close, plotE)
+bool condCrossAboveQ90 = not na(plotQ90) and ta.crossover(close, plotQ90)
+
+alertcondition(condCrossBelowQ10, title="GigaBTC Deep Value (Cross Below q10)", message="GigaBTC v1.02: Price crossed below q10 Deep Value corridor bound.")
+alertcondition(condCrossBelowFv,  title="GigaBTC Cross Below Fair Value (q50)", message="GigaBTC v1.02: Price crossed below Ensemble E Fair Value median.")
+alertcondition(condCrossAboveQ90, title="GigaBTC Overheated (Cross Above q90)", message="GigaBTC v1.02: Price crossed above q90 Overheated corridor bound.")

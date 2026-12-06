@@ -1,0 +1,239 @@
+{
+  "name": "GigaBTC",
+  "version": "1.02",
+  "release_date": "2026-12-19",
+  "status": "frozen_baseline",
+  "license": {
+    "code": "MIT",
+    "benchmark": "MIT",
+    "paper_and_documentation": "CC-BY-4.0",
+    "paper_license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "third_party_data": "respective upstream provider terms",
+    "contributions": "inbound = outbound (MIT for code, CC BY 4.0 for methodology prose); applies to humans and AI agents"
+  },
+  "methodology_url": "https://gigabtc.app/methodology/",
+  "summary": "Walk-forward structural and non-parametric quantile forecasting model for long-horizon Bitcoin (BTC/USD) price distributions.",
+  "asset": {
+    "symbol": "BTC/USD",
+    "frequency": "monthly",
+    "genesis_date": "2009-01-03",
+    "panel_start": "2010-07",
+    "panel_end": "2026-12",
+    "last_complete_month": "2026-11",
+    "observations": 198
+  },
+  "architecture": {
+    "point_estimator": "0.5 * Component_A + 0.5 * Component_B (in log-price space)",
+    "components": [
+      {
+        "id": "Component_A",
+        "name": "Anchored Damped Halving Cycles",
+        "module": "model/component_a.py",
+        "key_constraints": {
+          "top_confirmation_drawdown_ratio": 0.7,
+          "bottom_confirmation_rebound_ratio": 1.5,
+          "minimum_crash_floor_pct": -35,
+          "nominal_growth_floor": "48-month log growth of 2-month lagged US M2"
+        }
+      },
+      {
+        "id": "Component_B",
+        "name": "Median (L1) Power-Law + Damped Epoch-Phase Oscillator",
+        "module": "model/component_b.py",
+        "key_constraints": {
+          "trend_estimator": "univariate L1 median regression on ln(days_since_genesis)",
+          "oscillator_period_months": 48,
+          "initial_offset_decay_tau_months": 24
+        }
+      }
+    ],
+    "uncertainty_corridor": {
+      "module": "model/corridor.py",
+      "nominal_coverage": 0.8,
+      "quantiles": [
+        0.1,
+        0.9
+      ],
+      "pooling_window_months": "+/-2",
+      "empirically_supported_horizon_months": 72,
+      "extrapolation_rule": "sqrt(h / 72) capped at 1.5x"
+    },
+    "horizons_months": {
+      "min": 1,
+      "max": 228,
+      "walk_forward_primary_evaluation": "1-48",
+      "point_horizon_diagnostics": [
+        12,
+        24,
+        36,
+        48,
+        60
+      ]
+    }
+  },
+  "dataset": {
+    "path": "data/btc_monthly_panel.csv",
+    "rows": 198,
+    "columns": 34,
+    "causality_rules": [
+      "All model fits at origin c use strictly realized observations t <= c",
+      "Running incomplete calendar month is excluded from walk-forward scoring",
+      "US M2 monetary aggregate enforces a mandatory 2-month publication lag (m2_lag2)"
+    ],
+    "primary_sources": [
+      {
+        "family": "Spot Market OHLCV",
+        "sources": [
+          "Bitstamp",
+          "Binance"
+        ],
+        "columns": [
+          "close",
+          "open",
+          "high",
+          "low",
+          "close_ohlc",
+          "ohlc_src",
+          "log_ret",
+          "ath",
+          "drawdown",
+          "days_since_ath"
+        ]
+      },
+      {
+        "family": "Protocol Issuance Calendar",
+        "sources": [
+          "Bitcoin blockchain deterministic halving schedule"
+        ],
+        "columns": [
+          "height",
+          "supply",
+          "s2f",
+          "months_since_halving",
+          "months_to_next_halving_est"
+        ]
+      },
+      {
+        "family": "On-Chain Valuation & Network",
+        "sources": [
+          "Bitcoin public ledger",
+          "Coin Metrics Community Data"
+        ],
+        "columns": [
+          "realized",
+          "mvrv",
+          "hashrate",
+          "hash_ribbon"
+        ]
+      },
+      {
+        "family": "Macroeconomic Liquidity",
+        "sources": [
+          "Federal Reserve Economic Data (FRED): M2SL (2M lag), DTWEXBGS"
+        ],
+        "columns": [
+          "m2_lag2",
+          "m2_yoy_lag2",
+          "dxy_broad",
+          "dxy_6m_logchg"
+        ]
+      },
+      {
+        "family": "Market Sentiment",
+        "sources": [
+          "Alternative.me Crypto Fear & Greed Index"
+        ],
+        "columns": [
+          "fng"
+        ]
+      }
+    ]
+  },
+  "benchmark_baseline": {
+    "command": "python3 benchmark.py --json",
+    "protocol": "Quarterly walk-forward origins from 2018-03 (plus 2018-12 and 2022-11), strict real-time corridor calibration",
+    "origins_evaluated": 32,
+    "aggregate_1_48m": {
+      "Ensemble_E": {
+        "n": 1326,
+        "rmse_log": 0.364,
+        "mdae_pct": 27,
+        "bias_pct": 0,
+        "cov_80": 0.73,
+        "pinball_80": 0.185
+      },
+      "Component_A": {
+        "n": 1326,
+        "rmse_log": 0.386,
+        "mdae_pct": 26,
+        "bias_pct": 19,
+        "cov_80": 0.75,
+        "pinball_80": 0.174
+      },
+      "Component_B": {
+        "n": 1326,
+        "rmse_log": 0.523,
+        "mdae_pct": 40,
+        "bias_pct": -15,
+        "cov_80": 0.65,
+        "pinball_80": 0.274
+      },
+      "Ensemble_E_Swings": {
+        "n": 1326,
+        "rmse_log": 0.426,
+        "mdae_pct": 34,
+        "bias_pct": -1,
+        "cov_80": 0.77,
+        "pinball_80": 0.211
+      }
+    },
+    "point_horizons_ensemble_e": {
+      "12": {
+        "n": 32,
+        "rmse_log": 0.381,
+        "mdae_pct": 38,
+        "bias_pct": -7,
+        "cov_80": 0.77,
+        "pinball_80": 0.137
+      },
+      "24": {
+        "n": 28,
+        "rmse_log": 0.391,
+        "mdae_pct": 32,
+        "bias_pct": -4,
+        "cov_80": 0.73,
+        "pinball_80": 0.204
+      },
+      "36": {
+        "n": 24,
+        "rmse_log": 0.439,
+        "mdae_pct": 36,
+        "bias_pct": -12,
+        "cov_80": 0.73,
+        "pinball_80": 0.259
+      },
+      "48": {
+        "n": 20,
+        "rmse_log": 0.49,
+        "mdae_pct": 37,
+        "bias_pct": -12,
+        "cov_80": 0.44,
+        "pinball_80": 0.331
+      },
+      "60": {
+        "n": 15,
+        "rmse_log": 0.37,
+        "mdae_pct": 30,
+        "bias_pct": -7,
+        "cov_80": 0.31,
+        "pinball_80": 0.474
+      }
+    }
+  },
+  "planned_interfaces": {
+    "mcp_server": "https://gigabtc.app/mcp (planned)",
+    "openapi_spec": "https://gigabtc.app/api/model/openapi.json (planned)",
+    "llms_txt": "https://gigabtc.app/llms.txt (planned)",
+    "model_hub": "Hugging Face Hub & GitHub open research release (planned)"
+  }
+}

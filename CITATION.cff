@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use this model or methodology, please cite it as below."
+type: software
+title: "GigaBTC Model"
+version: "1.02"
+date-released: "2026-12-01"
+authors:
+  - name: "GigaBTC Quantitative Research"
+license: MIT
+repository-code: "https://github.com/gigabtc-research/gigabtc-model"
+url: "https://gigabtc.app/methodology/"
+keywords:
+  - "Bitcoin"
+  - "BTC/USD"
+  - "price forecasting"
+  - "quantile forecasting"
+  - "walk-forward validation"
+  - "halving cycle"
+  - "power-law regression"
+  - "non-parametric prediction intervals"
+  - "time series"
+  - "ensemble forecasting"
+  - "regime classification"
+abstract: "This paper specifies the GigaBTC v1.02 forecasting system for Bitcoin (BTC/USD) across monthly horizons from one month to nineteen years. The central estimator is an equal-weight log-space ensemble combining an anchored damped halving-cycle model with a median (L1) power-law regression augmented by a geometrically damped epoch-phase oscillator. All parameters, cycle extrema, and error distributions are estimated strictly walk-forward using only information realized at or before each forecast origin. Predictive uncertainty is quantified via a non-parametric 80% corridor [q10, q90] constructed from pooled out-of-sample log forecast errors rather than parametric distributional assumptions. Across 1,326 quarterly walk-forward origin-horizon pairs spanning horizons 1\u201348 months since March 2018, the ensemble eliminates the +19% upward median bias of pure damped cycles (0% aggregate bias) and reduces log-RMSE from 0.386 to 0.364. A complementary three-state walk-forward regime classifier with frozen pre-2021 thresholds separates accumulation, neutral, and distribution phases."
+preferred-citation:
+  type: report
+  title: "GigaBTC: A Walk-Forward Structural and Non-Parametric Quantile Model for Long-Horizon Bitcoin Price Forecasting"
+  authors:
+    - name: "GigaBTC Quantitative Research"
+  version: "1.02"
+  year: 2026
+  month: 12
+  institution:
+    name: "GigaBTC Quantitative Research"
+  url: "https://gigabtc.app/methodology/gigabtc-v1.02-methodology.pdf"
+  license: CC-BY-4.0
+  notes: "Technical Working Paper. JEL Classification: C22, C53, G17."

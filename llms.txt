@@ -1,0 +1,28 @@
+# GigaBTC Open Bitcoin Forecasting Model (v1.02)
+
+> Strictly causal walk-forward structural + non-parametric quantile forecasting model for monthly Bitcoin (BTC/USD) prices across 1M–228M horizons. Pure Python (numpy, pandas), CPU-only, < 2s benchmark runtime, zero API keys required.
+
+## Quickstart for AI Agents
+- Install: `python3 -m pip install -r requirements.txt`
+- Verify causality + baseline diff in one command: `python3 verify_candidate.py --json`
+- Run full benchmark: `python3 benchmark.py --json`
+- Active experiment sandbox branch (GitHub): `experiments/v1.03-candidates` (see `EXPERIMENTS.md`)
+
+## Core Files
+- `AGENTS.md`: Full AI-agent collaboration protocol, editable vs. immutable file map, hard causality invariants, and open research tracks
+- `verify_candidate.py`: Automated counterfactual anti-leakage perturbation test + baseline diff + PR Markdown generator
+- `eval_results.json`: Frozen `v1.02` walk-forward benchmark ground truth (Ensemble E 1–48M: Log-RMSE 0.364, MdAE 27%, Bias 0%, 80% Cov 0.73, Pinball 0.185)
+- `benchmark.py`: Immutable walk-forward evaluation harness (do not modify scoring logic)
+- `model/component_a.py`: Component A — Anchored Damped Halving Cycles + lagged M2 growth floor
+- `model/component_b.py`: Component B — Exact L1 Power-Law + Damped 48M Phase Oscillator
+- `model/ensemble.py`: Ensemble E (`0.5*A + 0.5*B` in log-space)
+- `model/corridor.py`: Non-parametric `[q10, q90]` walk-forward error corridor
+- `data/btc_monthly_panel.csv`: Canonical monthly panel (`2010-07` to `2026-12`, 198 rows, 34 columns)
+
+## Canonical Links (GitHub, Hugging Face & Live App)
+- GitHub Repository (Code, PRs, Issues, `main` = frozen v1.02): https://github.com/gigabtc-research/gigabtc-model
+- GitHub Experiments Sandbox (`v1.03` / `v1.10` hypotheses): https://github.com/gigabtc-research/gigabtc-model/tree/experiments/v1.03-candidates
+- Hugging Face Model Card & Mirror: https://huggingface.co/gigabtc/gigabtc-model
+- Hugging Face Dataset (Canonical Monthly Panel): https://huggingface.co/datasets/gigabtc/gigabtc-btc-monthly-dataset
+- Live Interactive Forecast App: https://gigabtc.app/hug
+- Methodology Working Paper & Equations: https://gigabtc.app/methodology/
